@@ -46,13 +46,13 @@ jobs:
           # Fallback: the project was uploaded as a .zip instead of extracted files.
           if [ -z "$PROJECT_DIR" ]; then
             while IFS= read -r z; do
-              echo "::warning::No settings.gradle in the repo files. Trying to extract $z (better: upload the extracted files, not the zip)."
+              echo "::warning::No settings.gradle in the repo files. Trying to extract $z (newest zip first; better: upload the extracted files, not the zip)."
               rm -rf _extracted
               mkdir -p _extracted
               unzip -q -o "$z" -d _extracted || continue
               PROJECT_DIR=$(find_project _extracted)
               if [ -n "$PROJECT_DIR" ]; then break; fi
-            done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort)
+            done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort -V -r)
           fi
 
           if [ -z "$PROJECT_DIR" ]; then
@@ -179,6 +179,116 @@ jobs:
           else
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
             echo "No complete Gradle wrapper in the project; using Gradle 8.9"
+          fi
+
+      - name: Apply known source fixes (only if the project still has the old versions)
+        run: |
+          cd "$PROJECT_DIR"
+
+          # Fix 1: old tools/fetch.py downloads from the retired "2024" dataset branch (HTTP 404).
+          if [ -f tools/fetch.py ] && grep -q 'bible_databases/2024/' tools/fetch.py; then
+            echo "::warning::tools/fetch.py still points at the retired 2024 dataset branch; replacing it with the fixed version for this build."
+            cat > tools/fetch.py << 'PYEOF'
+          """Download public-domain Bible datasets during the GitHub Actions build.
+
+          Source: scrollmapper/bible_databases (current layout lives on the default branch).
+          The script tries a few known URL layouts for each translation. KJV is required;
+          the other translations are skipped if they cannot be downloaded.
+          """
+          import json, os, pathlib, time, urllib.error, urllib.request
+
+          out = pathlib.Path('app/src/main/assets')
+          out.mkdir(parents=True, exist_ok=True)
+
+          RAW = os.environ.get('LW_DATA_RAW', 'https://raw.githubusercontent.com/scrollmapper/bible_databases')
+          REFS = ['master', 'main']
+          PATHS = ['formats/json/{v}.json', 'formats/json/{v}/{v}.json']
+          versions = ['KJV', 'ASV', 'BBE', 'Darby', 'YLT', 'Webster', 'DRC']
+
+
+          def candidates(v):
+              for ref in REFS:
+                  for p in PATHS:
+                      yield f"{RAW}/{ref}/{p.format(v=v)}"
+
+
+          def normalize(data):
+              books = data['books']
+              assert books and books[0]['chapters']
+              return [
+                  {'name': b['name'],
+                   'chapters': [{'chapter': c['chapter'],
+                                 'verses': [{'verse': x['verse'], 'text': x['text']} for x in c['verses']]}
+                                for c in b['chapters']]}
+                  for b in books
+              ]
+
+
+          def download(v):
+              last = None
+              for url in candidates(v):
+                  for attempt in range(2):
+                      try:
+                          with urllib.request.urlopen(url, timeout=90) as r:
+                              data = json.load(r)
+                          result = normalize(data)
+                          print(f'{v}: OK from {url}', flush=True)
+                          return result
+                      except urllib.error.HTTPError as e:
+                          last = f'{url} -> HTTP {e.code}'
+                          print(f'{v}: {last}', flush=True)
+                          if e.code == 404:
+                              break  # no point retrying a missing file
+                          time.sleep(2)
+                      except Exception as e:  # network error or unexpected JSON shape
+                          last = f'{url} -> {type(e).__name__}: {e}'
+                          print(f'{v}: {last}', flush=True)
+                          time.sleep(2)
+              raise RuntimeError(f'{v}: all download locations failed. Last error: {last}')
+
+
+          def list_repo_paths(name):
+              """Diagnostic only: show where a translation file actually lives in the dataset repo."""
+              try:
+                  url = 'https://api.github.com/repos/scrollmapper/bible_databases/git/trees/master?recursive=1'
+                  with urllib.request.urlopen(url, timeout=60) as r:
+                      tree = json.load(r)['tree']
+                  hits = [t['path'] for t in tree if name.lower() in t['path'].lower() and 'json' in t['path'].lower()]
+                  print(f'Paths in the dataset repo matching {name} (json):', hits[:20], flush=True)
+              except Exception as e:
+                  print('Could not list dataset repo paths:', e, flush=True)
+
+
+          manifest = []
+          for v in versions:
+              try:
+                  data = download(v)
+              except Exception as e:
+                  print(e, flush=True)
+                  if v == 'KJV':
+                      list_repo_paths('KJV')
+                      raise
+                  print(f'Skipping optional translation {v}', flush=True)
+                  continue
+              (out / (v + '.js')).write_text(
+                  'window.bibleData=window.bibleData||{};window.bibleData[' + json.dumps(v) + ']='
+                  + json.dumps(data, ensure_ascii=False) + ';', encoding='utf8')
+              manifest.append(v)
+
+          (out / 'versions.js').write_text('const versions=' + json.dumps(manifest) + ';', encoding='utf8')
+          print('Included:', manifest)
+          PYEOF
+          else
+            echo "tools/fetch.py is already up to date; no change."
+          fi
+
+          # Fix 2: android:postSplashScreenTheme is not a platform attribute and breaks resource linking.
+          STYLES=app/src/main/res/values-v31/styles.xml
+          if [ -f "$STYLES" ] && grep -q 'android:postSplashScreenTheme' "$STYLES"; then
+            echo "::warning::Removing unsupported android:postSplashScreenTheme from $STYLES for this build."
+            sed -i 's#<item name="android:postSplashScreenTheme">[^<]*</item>##' "$STYLES"
+          else
+            echo "$STYLES needs no change."
           fi
 
       - name: Download Bible data
