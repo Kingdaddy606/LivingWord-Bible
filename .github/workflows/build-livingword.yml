@@ -27,12 +27,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect project structure and Gradle configuration
+      - name: Locate Android project
         run: |
           echo "::group::Repository tree (depth 3)"
-          find . -maxdepth 3 -not -path './.git/*' -not -path './.git' | sort
+          find . -maxdepth 3 -not -path './.git' -not -path './.git/*' | sort
           echo "::endgroup::"
 
+          # Prints the directory holding the shallowest settings.gradle(.kts) under $1.
+          find_project() {
+            local hit
+            hit=$(find "$1" -maxdepth 3 -type f -name 'settings.gradle*' -not -path '*/.git/*' 2>/dev/null \
+              | awk '{print length($0), $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
+            if [ -n "$hit" ]; then dirname "$hit"; fi
+          }
+
+          PROJECT_DIR=$(find_project .)
+
+          # Fallback: the project was uploaded as a .zip instead of extracted files.
+          if [ -z "$PROJECT_DIR" ]; then
+            while IFS= read -r z; do
+              echo "::warning::No settings.gradle in the repo files. Trying to extract $z (better: upload the extracted files, not the zip)."
+              rm -rf _extracted
+              mkdir -p _extracted
+              unzip -q -o "$z" -d _extracted || continue
+              PROJECT_DIR=$(find_project _extracted)
+              if [ -n "$PROJECT_DIR" ]; then break; fi
+            done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::No settings.gradle or settings.gradle.kts found in the repository (searched 3 levels deep, and inside any .zip files). Upload the EXTRACTED project files (app/, tools/, build.gradle, settings.gradle, ...) to the repository root."
+            exit 1
+          fi
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "::error::Found Gradle settings in '$PROJECT_DIR' but there is no 'app' directory there, so ':app:assembleDebug' cannot exist."
+            exit 1
+          fi
+
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          if [ "$PROJECT_DIR" = "." ]; then PREFIX=""; else PREFIX="$PROJECT_DIR/"; fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "Android project directory: $PROJECT_DIR"
+
+          cd "$PROJECT_DIR"
           for f in \
             settings.gradle settings.gradle.kts \
             build.gradle build.gradle.kts \
@@ -49,17 +87,9 @@ jobs:
             fi
           done
 
-          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
-            echo "::error::No settings.gradle(.kts) in the repository root. The Android project must be at the repo root, or the workflow needs a working-directory."
-            exit 1
-          fi
-          if [ ! -d app ]; then
-            echo "::error::No 'app' directory found, so the ':app:assembleDebug' task cannot exist."
-            exit 1
-          fi
-
       - name: Detect SDK versions from Gradle files
         run: |
+          cd "$PROJECT_DIR"
           FILES=$(find . -maxdepth 3 \( -name 'build.gradle' -o -name 'build.gradle.kts' -o -name 'libs.versions.toml' \) -not -path './.git/*' || true)
 
           COMPILE_SDK=$(grep -hoE 'compileSdk(Version)?[[:space:]]*=?[[:space:]]*"?[0-9]+' $FILES 2>/dev/null | grep -oE '[0-9]+$' | sort -n | tail -n 1 || true)
@@ -70,16 +100,19 @@ jobs:
             echo "::warning::Could not detect compileSdk in the Gradle files; falling back to 35."
           fi
           if [ -z "$BUILD_TOOLS" ]; then
-            BUILD_TOOLS=35.0.0
-            echo "::warning::No explicit buildToolsVersion found; installing 35.0.0 (Gradle will use the AGP default and can fetch it if needed)."
+            # No explicit version: Gradle uses the plugin's default (34.0.0 for AGP 8.7.x). Install both so neither needs a download.
+            BUILD_TOOLS_LIST="34.0.0 35.0.0"
+            echo "No explicit buildToolsVersion; installing $BUILD_TOOLS_LIST"
+          else
+            BUILD_TOOLS_LIST="$BUILD_TOOLS"
           fi
 
           echo "COMPILE_SDK=$COMPILE_SDK" >> "$GITHUB_ENV"
-          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS_LIST=$BUILD_TOOLS_LIST" >> "$GITHUB_ENV"
 
-          echo "Detected compileSdk:      $COMPILE_SDK"
-          echo "Build tools to install:   $BUILD_TOOLS"
-          echo "--- Android Gradle Plugin / Java / Kotlin hints ---"
+          echo "Detected compileSdk:    $COMPILE_SDK"
+          echo "Build tools to install: $BUILD_TOOLS_LIST"
+          echo "--- Android Gradle Plugin / Java hints ---"
           grep -hnE 'com\.android\.(application|tools\.build:gradle)|^agp|androidGradlePlugin|sourceCompatibility|targetCompatibility|jvmTarget|jvmToolchain|JavaVersion' $FILES 2>/dev/null || echo "(none found)"
 
       - name: Set up Java 17
@@ -119,51 +152,56 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
           set -o pipefail
 
-          # Each package is its own argument.
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-${COMPILE_SDK}" \
-            "build-tools;${BUILD_TOOLS}"
+          # Build the package list as an array so every package is a separate argument.
+          PKGS=("platform-tools" "platforms;android-${COMPILE_SDK}")
+          for bt in $BUILD_TOOLS_LIST; do
+            PKGS+=("build-tools;${bt}")
+          done
+          echo "Installing: ${PKGS[*]}"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "${PKGS[@]}"
 
           echo "::group::Installed SDK packages"
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed
           echo "::endgroup::"
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          # Use the project's wrapper when it is complete; otherwise install Gradle 8.9.
-          gradle-version: ${{ (hashFiles('gradlew') == '' || hashFiles('gradle/wrapper/gradle-wrapper.jar') == '') && '8.9' || '' }}
+          gradle-version: '8.9'
 
       - name: Select Gradle command
         run: |
+          cd "$PROJECT_DIR"
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
             echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
-            echo "Using the Gradle wrapper"
+            echo "Using the project's Gradle wrapper"
           else
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
-            echo "No complete wrapper found; using Gradle 8.9 installed by setup-gradle"
+            echo "No complete Gradle wrapper in the project; using Gradle 8.9"
           fi
 
       - name: Download Bible data
         run: |
+          cd "$PROJECT_DIR"
           if [ ! -f tools/fetch.py ]; then
-            echo "::error::tools/fetch.py not found. Your earlier workflow ran it before the build, so the app likely needs its output."
+            echo "::error::tools/fetch.py not found in $PROJECT_DIR."
             exit 1
           fi
-          python3 tools/fetch.py 2>&1 | tee fetch.log
+          python3 tools/fetch.py 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
 
       - name: Build debug APK
         run: |
+          cd "$PROJECT_DIR"
           $GRADLE_CMD --version
-          $GRADLE_CMD :app:assembleDebug --stacktrace --console=plain --no-daemon 2>&1 | tee build.log
+          $GRADLE_CMD :app:assembleDebug --stacktrace --console=plain --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Verify APK was generated
         run: |
+          cd "$PROJECT_DIR"
           APK_DIR="app/build/outputs/apk/debug"
           if ! ls "$APK_DIR"/*.apk > /dev/null 2>&1; then
-            echo "::error::No APK found in $APK_DIR. Build output contents:"
+            echo "::error::No APK found in $PROJECT_DIR/$APK_DIR. Build output contents:"
             find app/build/outputs -maxdepth 4 2>/dev/null || echo "(app/build/outputs does not exist)"
             exit 1
           fi
@@ -180,7 +218,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LivingWord-Android-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_PREFIX }}app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -203,7 +241,7 @@ jobs:
           path: |
             build.log
             fetch.log
-            app/build/reports/
-            app/build/outputs/logs/
+            ${{ env.PROJECT_PREFIX }}app/build/reports/
+            ${{ env.PROJECT_PREFIX }}app/build/outputs/logs/
           if-no-files-found: ignore
           retention-days: 7
