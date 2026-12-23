@@ -1,4 +1,3 @@
-
 name: Build Living Word APK
 
 on:
@@ -20,39 +19,92 @@ jobs:
     name: Build Living Word Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract Living Word V8 source
-        shell: bash
+      - name: Locate and extract Living Word source
         run: |
           set -e
 
-          ZIP="LivingWord_v8_Language_Expansion.zip"
+          echo "Checking repository..."
 
-          if [ ! -f "$ZIP" ]; then
-            echo "::error::V8 source ZIP not found: $ZIP"
-            echo "Files in repository:"
-            ls -lah
+          find . -maxdepth 3 -not -path './.git/*' -type f | sort
+
+          PROJECT_DIR=""
+
+          # First check whether the Android project is already extracted.
+          PROJECT_FILE=$(find . -maxdepth 4 -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path './.git/*' | head -n 1 || true)
+
+          if [ -n "$PROJECT_FILE" ]; then
+            PROJECT_DIR=$(dirname "$PROJECT_FILE")
+          fi
+
+          # Otherwise extract the latest available Living Word ZIP.
+          if [ -z "$PROJECT_DIR" ]; then
+
+            mkdir -p _livingword_extract
+
+            mapfile -t ZIPS < <(
+              find . -maxdepth 3 -type f -iname '*.zip' \
+                -not -path './.git/*' | sort -V -r
+            )
+
+            for ZIP in "${ZIPS[@]}"; do
+              echo "Checking archive: $ZIP"
+
+              rm -rf _livingword_extract/*
+              unzip -q -o "$ZIP" -d _livingword_extract
+
+              PROJECT_FILE=$(find _livingword_extract \
+                -maxdepth 5 -type f \
+                \( -name settings.gradle -o -name settings.gradle.kts \) \
+                | head -n 1 || true)
+
+              if [ -n "$PROJECT_FILE" ]; then
+                PROJECT_DIR=$(dirname "$PROJECT_FILE")
+                echo "Found Android project in $ZIP"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::No valid Android project found."
             exit 1
           fi
 
-          mkdir -p livingword-source
-          unzip -q -o "$ZIP" -d livingword-source
+          PROJECT_DIR="${PROJECT_DIR#./}"
 
-          echo "Extracted project:"
-          find livingword-source -maxdepth 3 -type f | sort
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          test -f livingword-source/settings.gradle
-          test -f livingword-source/build.gradle
-          test -f livingword-source/app/build.gradle
-          test -f livingword-source/app/src/main/AndroidManifest.xml
-          test -f livingword-source/tools/fetch.py
-          test -f livingword-source/tools/fetch_languages.py
+          echo "Project directory: $PROJECT_DIR"
 
-          echo "PROJECT_DIR=livingword-source" >> "$GITHUB_ENV"
+          cd "$PROJECT_DIR"
+
+          for FILE in \
+            settings.gradle \
+            build.gradle \
+            app/build.gradle \
+            app/src/main/AndroidManifest.xml \
+            tools/fetch.py \
+            tools/fetch_languages.py; do
+
+            if [ ! -f "$FILE" ]; then
+              echo "::error::Missing required project file: $FILE"
+              exit 1
+            fi
+
+            echo "Verified: $FILE"
+          done
+
+          echo "Project verification successful."
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -60,23 +112,45 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
 
-      - name: Install Android SDK
-        shell: bash
+      - name: Detect Android SDK requirements
+        run: |
+          set -e
+
+          cd "$PROJECT_DIR"
+
+          COMPILE_SDK=$(grep -hoE 'compileSdk[[:space:]]*=?[[:space:]]*[0-9]+' \
+            app/build.gradle app/build.gradle.kts 2>/dev/null \
+            | grep -oE '[0-9]+$' | tail -n 1 || true)
+
+          if [ -z "$COMPILE_SDK" ]; then
+            COMPILE_SDK=35
+          fi
+
+          echo "COMPILE_SDK=$COMPILE_SDK" >> "$GITHUB_ENV"
+
+          echo "Detected Android compile SDK: $COMPILE_SDK"
+
+      - name: Install Android SDK packages
         run: |
           set -e
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK directory not found: $SDK_ROOT"
+            exit 1
+          fi
+
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
 
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" \
-              -type f -name sdkmanager 2>/dev/null | head -n 1)
+              -type f -name sdkmanager 2>/dev/null | head -n 1 || true)
           fi
 
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
@@ -87,14 +161,25 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
+          echo "Using SDK manager: $SDKMANAGER"
+
           set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses \
+            >/dev/null 2>&1 || true
           set -o pipefail
 
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
+          PACKAGES=(
+            "platform-tools"
+            "platforms;android-${COMPILE_SDK}"
             "build-tools;35.0.0"
+          )
+
+          echo "Installing SDK packages separately..."
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            --install "${PACKAGES[@]}"
+
+          echo "Android SDK installation successful."
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -102,39 +187,56 @@ jobs:
           gradle-version: '8.9'
 
       - name: Download existing Bible translations
-        working-directory: livingword-source
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          python tools/fetch.py
+
+          python tools/fetch.py 2>&1 | tee translation-download.log
 
       - name: Download Nigerian and international translations
-        working-directory: livingword-source
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
-          python tools/fetch_languages.py
 
-      - name: Build debug APK
-        working-directory: livingword-source
-        shell: bash
+          python tools/fetch_languages.py \
+            2>&1 | tee language-download.log
+
+      - name: Build Android debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
+          set -o pipefail
 
           gradle --version
 
           gradle :app:assembleDebug \
             --no-daemon \
             --stacktrace \
-            --console=plain 2>&1 | tee build.log
+            --console=plain \
+            2>&1 | tee build.log
 
-      - name: Verify APK
-        working-directory: livingword-source
+      - name: Verify generated APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -e
 
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APK_DIR="app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::APK output directory does not exist."
+            exit 1
+          fi
+
+          APK=$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name '*.apk' | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "::error::No APK was generated."
+            exit 1
+          fi
 
           if [ ! -s "$APK" ]; then
-            echo "::error::APK was not generated."
+            echo "::error::APK file is empty."
             exit 1
           fi
 
@@ -143,20 +245,23 @@ jobs:
           echo "APK successfully generated:"
           ls -lh "$APK"
 
-      - name: Upload APK
+      - name: Upload Living Word APK
         uses: actions/upload-artifact@v4
         with:
           name: LivingWord-Android-APK
-          path: livingword-source/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build log
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: LivingWord-Build-Logs
-          path: livingword-source/build.log
+          name: LivingWord-Build-Diagnostics
+          path: |
+            ${{ env.PROJECT_DIR }}/translation-download.log
+            ${{ env.PROJECT_DIR }}/language-download.log
+            ${{ env.PROJECT_DIR }}/build.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 14
           
