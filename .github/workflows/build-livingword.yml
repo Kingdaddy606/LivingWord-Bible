@@ -181,18 +181,18 @@ jobs:
             echo "No complete Gradle wrapper in the project; using Gradle 8.9"
           fi
 
-      - name: Apply known source fixes (only if the project still has the old versions)
+      - name: Apply known source fixes
         run: |
           cd "$PROJECT_DIR"
 
-          # Fix 1: old tools/fetch.py downloads from the retired "2024" dataset branch (HTTP 404).
-          if [ -f tools/fetch.py ] && grep -q 'bible_databases/2024/' tools/fetch.py; then
-            echo "::warning::tools/fetch.py still points at the retired 2024 dataset branch; replacing it with the fixed version for this build."
+          # Fix 1: replace tools/fetch.py with a version that tries a mirror (jsDelivr) first.
+          if [ -f tools/fetch.py ] && grep -q 'scrollmapper' tools/fetch.py; then
+            echo "Replacing tools/fetch.py with the mirror-enabled version for this build."
             cat > tools/fetch.py << 'PYEOF'
           """Download public-domain Bible datasets during the GitHub Actions build.
 
           Source: scrollmapper/bible_databases (current layout lives on the default branch).
-          The script tries a few known URL layouts for each translation. KJV is required;
+          The script tries jsDelivr first, then raw.githubusercontent.com. KJV is required;
           the other translations are skipped if they cannot be downloaded.
           """
           import json, os, pathlib, time, urllib.error, urllib.request
@@ -200,6 +200,7 @@ jobs:
           out = pathlib.Path('app/src/main/assets')
           out.mkdir(parents=True, exist_ok=True)
 
+          CDN = 'https://cdn.jsdelivr.net/gh/scrollmapper/bible_databases'
           RAW = os.environ.get('LW_DATA_RAW', 'https://raw.githubusercontent.com/scrollmapper/bible_databases')
           REFS = ['master', 'main']
           PATHS = ['formats/json/{v}.json', 'formats/json/{v}/{v}.json']
@@ -209,6 +210,7 @@ jobs:
           def candidates(v):
               for ref in REFS:
                   for p in PATHS:
+                      yield f"{CDN}@{ref}/{p.format(v=v)}"
                       yield f"{RAW}/{ref}/{p.format(v=v)}"
 
 
@@ -227,7 +229,7 @@ jobs:
           def download(v):
               last = None
               for url in candidates(v):
-                  for attempt in range(2):
+                  for attempt in range(3):
                       try:
                           with urllib.request.urlopen(url, timeout=90) as r:
                               data = json.load(r)
@@ -239,11 +241,11 @@ jobs:
                           print(f'{v}: {last}', flush=True)
                           if e.code == 404:
                               break  # no point retrying a missing file
-                          time.sleep(2)
+                          time.sleep(5 * (attempt + 1))
                       except Exception as e:  # network error or unexpected JSON shape
                           last = f'{url} -> {type(e).__name__}: {e}'
                           print(f'{v}: {last}', flush=True)
-                          time.sleep(2)
+                          time.sleep(5 * (attempt + 1))
               raise RuntimeError(f'{v}: all download locations failed. Last error: {last}')
 
 
@@ -279,7 +281,7 @@ jobs:
           print('Included:', manifest)
           PYEOF
           else
-            echo "tools/fetch.py is already up to date; no change."
+            echo "tools/fetch.py does not use scrollmapper; no change."
           fi
 
           # Fix 2: android:postSplashScreenTheme is not a platform attribute and breaks resource linking.
