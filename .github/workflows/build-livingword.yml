@@ -311,10 +311,21 @@ jobs:
             echo "::warning::One or more optional language downloads failed. Continuing with the Bible data already bundled in the project."
           fi
 
-      - name: Download cross references
+      - name: Download cross references (optional)
         run: |
           cd "$PROJECT_DIR"
-          python3 tools/fetch_crossrefs.py
+          # Cross-reference data is supplementary. Some uploaded ZIP snapshots do
+          # not include this helper, so its absence must not block APK creation.
+          if [ ! -f tools/fetch_crossrefs.py ]; then
+            echo "::warning::tools/fetch_crossrefs.py is not present in this source snapshot; skipping optional cross-reference download."
+            exit 0
+          fi
+          set -o pipefail
+          if python3 tools/fetch_crossrefs.py 2>&1 | tee "$GITHUB_WORKSPACE/crossrefs.log"; then
+            echo "Cross-reference download completed."
+          else
+            echo "::warning::Cross-reference download failed; continuing with the cross-reference data already bundled in the app."
+          fi
 
       - name: Build debug APK
         run: |
