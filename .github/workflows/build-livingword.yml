@@ -1,4 +1,3 @@
-
 name: Build Living Word APK
 
 on:
@@ -11,54 +10,110 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-livingword-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build Living Word V8.1
+    name: Build Android debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract corrected V8.1 source
-        shell: bash
+      - name: Locate Android project
         run: |
-          set -euo pipefail
+          echo "::group::Repository tree (depth 3)"
+          find . -maxdepth 3 -not -path './.git' -not -path './.git/*' | sort
+          echo "::endgroup::"
 
-          ZIP="LivingWord_v8_1_Language_Fetch_Fix.zip"
+          # Prints the directory holding the shallowest settings.gradle(.kts) under $1.
+          find_project() {
+            local hit
+            hit=$(find "$1" -maxdepth 3 -type f -name 'settings.gradle*' -not -path '*/.git/*' 2>/dev/null \
+              | awk '{print length($0), $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
+            if [ -n "$hit" ]; then dirname "$hit"; fi
+          }
 
-          if [ ! -f "$ZIP" ]; then
-            echo "::error::Corrected V8.1 ZIP is missing."
-            ls -lah
+          PROJECT_DIR=$(find_project .)
+
+          # Fallback: the project was uploaded as a .zip instead of extracted files.
+          if [ -z "$PROJECT_DIR" ]; then
+            while IFS= read -r z; do
+              echo "::warning::No settings.gradle in the repo files. Trying to extract $z (newest zip first; better: upload the extracted files, not the zip)."
+              rm -rf _extracted
+              mkdir -p _extracted
+              unzip -q -o "$z" -d _extracted || continue
+              PROJECT_DIR=$(find_project _extracted)
+              if [ -n "$PROJECT_DIR" ]; then break; fi
+            done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort -V -r)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::No settings.gradle or settings.gradle.kts found in the repository (searched 3 levels deep, and inside any .zip files). Upload the EXTRACTED project files (app/, tools/, build.gradle, settings.gradle, ...) to the repository root."
+            exit 1
+          fi
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "::error::Found Gradle settings in '$PROJECT_DIR' but there is no 'app' directory there, so ':app:assembleDebug' cannot exist."
             exit 1
           fi
 
-          unzip -t "$ZIP"
-
-          mkdir -p livingword-source
-          unzip -q "$ZIP" -d livingword-source
-
-          PROJECT_FILE=$(find livingword-source \
-            -name settings.gradle -type f -print -quit)
-
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "::error::Android project not found."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          if [ "$PROJECT_DIR" = "." ]; then PREFIX=""; else PREFIX="$PROJECT_DIR/"; fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Selected project: $PROJECT_DIR"
+          echo "PROJECT_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "Android project directory: $PROJECT_DIR"
 
-          test -f "$PROJECT_DIR/app/build.gradle"
-          test -f "$PROJECT_DIR/tools/fetch.py"
-          test -f "$PROJECT_DIR/tools/fetch_languages.py"
+          cd "$PROJECT_DIR"
+          for f in \
+            settings.gradle settings.gradle.kts \
+            build.gradle build.gradle.kts \
+            app/build.gradle app/build.gradle.kts \
+            gradle.properties \
+            gradle/libs.versions.toml \
+            gradle/wrapper/gradle-wrapper.properties; do
+            if [ -f "$f" ]; then
+              echo "::group::$f"
+              cat "$f"
+              echo "::endgroup::"
+            else
+              echo "(not found: $f)"
+            fi
+          done
 
-          echo "Corrected language downloader:"
-          grep -n 'ebible.org/Scriptures/' \
-            "$PROJECT_DIR/tools/fetch_languages.py"
+      - name: Detect SDK versions from Gradle files
+        run: |
+          cd "$PROJECT_DIR"
+          FILES=$(find . -maxdepth 3 \( -name 'build.gradle' -o -name 'build.gradle.kts' -o -name 'libs.versions.toml' \) -not -path './.git/*' || true)
+
+          COMPILE_SDK=$(grep -hoE 'compileSdk(Version)?[[:space:]]*=?[[:space:]]*"?[0-9]+' $FILES 2>/dev/null | grep -oE '[0-9]+$' | sort -n | tail -n 1 || true)
+          BUILD_TOOLS=$(grep -hoE 'buildToolsVersion[^0-9]*[0-9]+(\.[0-9]+)+' $FILES 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+$' | tail -n 1 || true)
+
+          if [ -z "$COMPILE_SDK" ]; then
+            COMPILE_SDK=35
+            echo "::warning::Could not detect compileSdk in the Gradle files; falling back to 35."
+          fi
+          if [ -z "$BUILD_TOOLS" ]; then
+            # No explicit version: Gradle uses the plugin's default (34.0.0 for AGP 8.7.x). Install both so neither needs a download.
+            BUILD_TOOLS_LIST="34.0.0 35.0.0"
+            echo "No explicit buildToolsVersion; installing $BUILD_TOOLS_LIST"
+          else
+            BUILD_TOOLS_LIST="$BUILD_TOOLS"
+          fi
+
+          echo "COMPILE_SDK=$COMPILE_SDK" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS_LIST=$BUILD_TOOLS_LIST" >> "$GITHUB_ENV"
+
+          echo "Detected compileSdk:    $COMPILE_SDK"
+          echo "Build tools to install: $BUILD_TOOLS_LIST"
+          echo "--- Android Gradle Plugin / Java hints ---"
+          grep -hnE 'com\.android\.(application|tools\.build:gradle)|^agp|androidGradlePlugin|sourceCompatibility|targetCompatibility|jvmTarget|jvmToolchain|JavaVersion' $FILES 2>/dev/null || echo "(none found)"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -66,106 +121,249 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Android SDK
-        shell: bash
+      - name: Install Android SDK packages (runner SDK + sdkmanager)
         run: |
-          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "SDK root: $SDK_ROOT"
 
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" \
-              -type f -name sdkmanager -print -quit)
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(find "$SDK_ROOT" -type f -name sdkmanager -path '*/bin/*' 2>/dev/null | sort -r | head -n 1 || true)
           fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::SDK manager not found."
+          if [ -z "$SDKMANAGER" ] && command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER=$(command -v sdkmanager)
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found. Contents of $SDK_ROOT:"
+            ls -la "$SDK_ROOT" || true
             exit 1
           fi
+          echo "Using sdkmanager: $SDKMANAGER"
 
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
+          "$SDKMANAGER" --version
+
+          # 'yes' gets SIGPIPE when sdkmanager exits; that is expected, so ignore the status.
           set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
           set -o pipefail
 
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+          # Build the package list as an array so every package is a separate argument.
+          PKGS=("platform-tools" "platforms;android-${COMPILE_SDK}")
+          for bt in $BUILD_TOOLS_LIST; do
+            PKGS+=("build-tools;${bt}")
+          done
+          echo "Installing: ${PKGS[*]}"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "${PKGS[@]}"
+
+          echo "::group::Installed SDK packages"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed
+          echo "::endgroup::"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Download English Bible translations
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
+      - name: Select Gradle command
         run: |
-          set -euo pipefail
-          python tools/fetch.py 2>&1 | tee english-download.log
-
-      - name: Download international Bible translations
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python tools/fetch_languages.py 2>&1 | tee language-download.log
-
-      - name: Build Android APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          gradle :app:assembleDebug \
-            --no-daemon \
-            --stacktrace \
-            --console=plain \
-            2>&1 | tee build.log
-
-      - name: Verify APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APK=$(find app/build/outputs/apk/debug \
-            -type f -name '*.apk' -print -quit)
-
-          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
-            echo "::error::APK was not generated."
-            exit 1
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+            echo "Using the project's Gradle wrapper"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+            echo "No complete Gradle wrapper in the project; using Gradle 8.9"
           fi
 
-          unzip -t "$APK"
-          ls -lh "$APK"
+      - name: Apply known source fixes (only if the project still has the old versions)
+        run: |
+          cd "$PROJECT_DIR"
 
-      - name: Upload Living Word APK
+          # Fix 1: old tools/fetch.py downloads from the retired "2024" dataset branch (HTTP 404).
+          if [ -f tools/fetch.py ] && grep -q 'bible_databases/2024/' tools/fetch.py; then
+            echo "::warning::tools/fetch.py still points at the retired 2024 dataset branch; replacing it with the fixed version for this build."
+            cat > tools/fetch.py << 'PYEOF'
+          """Download public-domain Bible datasets during the GitHub Actions build.
+
+          Source: scrollmapper/bible_databases (current layout lives on the default branch).
+          The script tries a few known URL layouts for each translation. KJV is required;
+          the other translations are skipped if they cannot be downloaded.
+          """
+          import json, os, pathlib, time, urllib.error, urllib.request
+
+          out = pathlib.Path('app/src/main/assets')
+          out.mkdir(parents=True, exist_ok=True)
+
+          RAW = os.environ.get('LW_DATA_RAW', 'https://raw.githubusercontent.com/scrollmapper/bible_databases')
+          REFS = ['master', 'main']
+          PATHS = ['formats/json/{v}.json', 'formats/json/{v}/{v}.json']
+          versions = ['KJV', 'ASV', 'BBE', 'Darby', 'YLT', 'Webster', 'DRC']
+
+
+          def candidates(v):
+              for ref in REFS:
+                  for p in PATHS:
+                      yield f"{RAW}/{ref}/{p.format(v=v)}"
+
+
+          def normalize(data):
+              books = data['books']
+              assert books and books[0]['chapters']
+              return [
+                  {'name': b['name'],
+                   'chapters': [{'chapter': c['chapter'],
+                                 'verses': [{'verse': x['verse'], 'text': x['text']} for x in c['verses']]}
+                                for c in b['chapters']]}
+                  for b in books
+              ]
+
+
+          def download(v):
+              last = None
+              for url in candidates(v):
+                  for attempt in range(2):
+                      try:
+                          with urllib.request.urlopen(url, timeout=90) as r:
+                              data = json.load(r)
+                          result = normalize(data)
+                          print(f'{v}: OK from {url}', flush=True)
+                          return result
+                      except urllib.error.HTTPError as e:
+                          last = f'{url} -> HTTP {e.code}'
+                          print(f'{v}: {last}', flush=True)
+                          if e.code == 404:
+                              break  # no point retrying a missing file
+                          time.sleep(2)
+                      except Exception as e:  # network error or unexpected JSON shape
+                          last = f'{url} -> {type(e).__name__}: {e}'
+                          print(f'{v}: {last}', flush=True)
+                          time.sleep(2)
+              raise RuntimeError(f'{v}: all download locations failed. Last error: {last}')
+
+
+          def list_repo_paths(name):
+              """Diagnostic only: show where a translation file actually lives in the dataset repo."""
+              try:
+                  url = 'https://api.github.com/repos/scrollmapper/bible_databases/git/trees/master?recursive=1'
+                  with urllib.request.urlopen(url, timeout=60) as r:
+                      tree = json.load(r)['tree']
+                  hits = [t['path'] for t in tree if name.lower() in t['path'].lower() and 'json' in t['path'].lower()]
+                  print(f'Paths in the dataset repo matching {name} (json):', hits[:20], flush=True)
+              except Exception as e:
+                  print('Could not list dataset repo paths:', e, flush=True)
+
+
+          manifest = []
+          for v in versions:
+              try:
+                  data = download(v)
+              except Exception as e:
+                  print(e, flush=True)
+                  if v == 'KJV':
+                      list_repo_paths('KJV')
+                      raise
+                  print(f'Skipping optional translation {v}', flush=True)
+                  continue
+              (out / (v + '.js')).write_text(
+                  'window.bibleData=window.bibleData||{};window.bibleData[' + json.dumps(v) + ']='
+                  + json.dumps(data, ensure_ascii=False) + ';', encoding='utf8')
+              manifest.append(v)
+
+          (out / 'versions.js').write_text('const versions=' + json.dumps(manifest) + ';', encoding='utf8')
+          print('Included:', manifest)
+          PYEOF
+          else
+            echo "tools/fetch.py is already up to date; no change."
+          fi
+
+          # Fix 2: android:postSplashScreenTheme is not a platform attribute and breaks resource linking.
+          STYLES=app/src/main/res/values-v31/styles.xml
+          if [ -f "$STYLES" ] && grep -q 'android:postSplashScreenTheme' "$STYLES"; then
+            echo "::warning::Removing unsupported android:postSplashScreenTheme from $STYLES for this build."
+            sed -i 's#<item name="android:postSplashScreenTheme">[^<]*</item>##' "$STYLES"
+          else
+            echo "$STYLES needs no change."
+          fi
+
+      - name: Download Bible data
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -f tools/fetch.py ]; then
+            echo "::error::tools/fetch.py not found in $PROJECT_DIR."
+            exit 1
+          fi
+          python3 tools/fetch.py 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
+
+      - name: Download licensed language editions
+        run: |
+          cd "$PROJECT_DIR"
+          python3 tools/fetch_languages.py 2>&1 | tee "$GITHUB_WORKSPACE/languages.log"
+
+      - name: Download cross references
+        run: |
+          cd "$PROJECT_DIR"
+          python3 tools/fetch_crossrefs.py
+
+      - name: Build debug APK
+        run: |
+          cd "$PROJECT_DIR"
+          $GRADLE_CMD --version
+          $GRADLE_CMD :app:assembleDebug --stacktrace --console=plain --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify APK was generated
+        run: |
+          cd "$PROJECT_DIR"
+          APK_DIR="app/build/outputs/apk/debug"
+          if ! ls "$APK_DIR"/*.apk > /dev/null 2>&1; then
+            echo "::error::No APK found in $PROJECT_DIR/$APK_DIR. Build output contents:"
+            find app/build/outputs -maxdepth 4 2>/dev/null || echo "(app/build/outputs does not exist)"
+            exit 1
+          fi
+          for apk in "$APK_DIR"/*.apk; do
+            if [ ! -s "$apk" ]; then
+              echo "::error::$apk is empty"
+              exit 1
+            fi
+            unzip -tq "$apk"
+            ls -lh "$apk"
+          done
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LivingWord-V8-1-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: LivingWord-Android-APK
+          path: ${{ env.PROJECT_PREFIX }}app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload diagnostic logs
+      - name: Show end of build log on failure
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "::group::Last 80 lines of build.log"
+            tail -n 80 build.log
+            echo "::endgroup::"
+          else
+            echo "build.log does not exist; the failure happened before or outside the Gradle build."
+          fi
+
+      - name: Upload build logs and reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: LivingWord-Build-Logs
           path: |
-            ${{ env.PROJECT_DIR }}/english-download.log
-            ${{ env.PROJECT_DIR }}/language-download.log
-            ${{ env.PROJECT_DIR }}/build.log
+            build.log
+            fetch.log
+            languages.log
+            ${{ env.PROJECT_PREFIX }}app/build/reports/
+            ${{ env.PROJECT_PREFIX }}app/build/outputs/logs/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 7
           
