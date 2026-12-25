@@ -300,10 +300,16 @@ jobs:
           fi
           python3 tools/fetch.py 2>&1 | tee "$GITHUB_WORKSPACE/fetch.log"
 
-      - name: Download licensed language editions
+      - name: Download licensed language editions (optional)
         run: |
           cd "$PROJECT_DIR"
-          python3 tools/fetch_languages.py 2>&1 | tee "$GITHUB_WORKSPACE/languages.log"
+          # Optional translations must never prevent the Android APK from building.
+          set -o pipefail
+          if python3 tools/fetch_languages.py 2>&1 | tee "$GITHUB_WORKSPACE/languages.log"; then
+            echo "Optional language downloads completed."
+          else
+            echo "::warning::One or more optional language downloads failed. Continuing with the Bible data already bundled in the project."
+          fi
 
       - name: Download cross references
         run: |
