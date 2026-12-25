@@ -1,4 +1,5 @@
 name: Build Living Word APK
+run-name: Build Living Word 9.2 APK
 
 on:
   workflow_dispatch:
@@ -14,6 +15,11 @@ concurrency:
   group: build-livingword-${{ github.ref }}
   cancel-in-progress: true
 
+# Change these two lines when you upload a new version.
+env:
+  SOURCE_ZIP: LivingWord_9_2_Updated_Source.zip
+  APP_VERSION: '9.2'
+
 jobs:
   build:
     name: Build Android debug APK
@@ -27,65 +33,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate Android project
+      - name: Unpack the chosen source ZIP
         run: |
-          echo "::group::Repository tree (depth 3)"
-          find . -maxdepth 3 -not -path './.git' -not -path './.git/*' | sort
-          echo "::endgroup::"
+          echo "Building Living Word $APP_VERSION from $SOURCE_ZIP"
 
-          # Prints the directory holding the shallowest settings.gradle(.kts) under $1.
-          find_project() {
-            local hit
-            hit=$(find "$1" -maxdepth 3 -type f -name 'settings.gradle*' -not -path '*/.git/*' 2>/dev/null \
-              | awk '{print length($0), $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
-            if [ -n "$hit" ]; then dirname "$hit"; fi
-          }
-
-          PROJECT_DIR=$(find_project .)
-
-          # Fallback: the project was uploaded as a .zip instead of extracted files.
-          if [ -z "$PROJECT_DIR" ]; then
-            while IFS= read -r z; do
-              echo "::warning::No settings.gradle in the repo files. Trying to extract $z (newest zip first; better: upload the extracted files, not the zip)."
-              rm -rf _extracted
-              mkdir -p _extracted
-              unzip -q -o "$z" -d _extracted || continue
-              PROJECT_DIR=$(find_project _extracted)
-              if [ -n "$PROJECT_DIR" ]; then break; fi
-            done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort -V -r)
-          fi
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::No settings.gradle or settings.gradle.kts found in the repository (searched 3 levels deep, and inside any .zip files). Upload the EXTRACTED project files (app/, tools/, build.gradle, settings.gradle, ...) to the repository root."
-            exit 1
-          fi
-          if [ ! -d "$PROJECT_DIR/app" ]; then
-            echo "::error::Found Gradle settings in '$PROJECT_DIR' but there is no 'app' directory there, so ':app:assembleDebug' cannot exist."
+          # Only this ZIP is used. Older ZIPs and loose files in the repo are ignored.
+          ZIP=$(find . -maxdepth 2 -type f -name "$SOURCE_ZIP" -not -path './.git/*' | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "::error::$SOURCE_ZIP not found. Upload it to the top level of the repository. ZIPs present:"
+            find . -maxdepth 2 -iname '*.zip' -not -path './.git/*'
             exit 1
           fi
 
-          PROJECT_DIR="${PROJECT_DIR#./}"
-          if [ "$PROJECT_DIR" = "." ]; then PREFIX=""; else PREFIX="$PROJECT_DIR/"; fi
+          rm -rf _extracted
+          mkdir -p _extracted
+          unzip -q "$ZIP" -d _extracted
+
+          SETTINGS=$(find _extracted -maxdepth 3 -type f -name 'settings.gradle*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::No settings.gradle inside $SOURCE_ZIP."
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS")
+
+          if ! grep -qE "versionName[ =]*['\"]${APP_VERSION//./\\.}['\"]" "$PROJECT_DIR"/app/build.gradle*; then
+            echo "::error::$SOURCE_ZIP is not version $APP_VERSION."
+            grep -h versionName "$PROJECT_DIR"/app/build.gradle* || true
+            exit 1
+          fi
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "PROJECT_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "PROJECT_PREFIX=$PROJECT_DIR/" >> "$GITHUB_ENV"
           echo "Android project directory: $PROJECT_DIR"
-
-          cd "$PROJECT_DIR"
-          for f in \
-            settings.gradle settings.gradle.kts \
-            build.gradle build.gradle.kts \
-            app/build.gradle app/build.gradle.kts \
-            gradle.properties \
-            gradle/libs.versions.toml \
-            gradle/wrapper/gradle-wrapper.properties; do
-            if [ -f "$f" ]; then
-              echo "::group::$f"
-              cat "$f"
-              echo "::endgroup::"
-            else
-              echo "(not found: $f)"
-            fi
-          done
 
       - name: Detect SDK versions from Gradle files
         run: |
@@ -181,117 +160,28 @@ jobs:
             echo "No complete Gradle wrapper in the project; using Gradle 8.9"
           fi
 
-      - name: Apply known source fixes
+      - name: Add a download mirror to fetch.py
         run: |
           cd "$PROJECT_DIR"
-
-          # Fix 1: replace tools/fetch.py with a version that tries a mirror (jsDelivr) first.
-          if [ -f tools/fetch.py ] && grep -q 'scrollmapper' tools/fetch.py; then
-            echo "Replacing tools/fetch.py with the mirror-enabled version for this build."
-            cat > tools/fetch.py << 'PYEOF'
-          """Download public-domain Bible datasets during the GitHub Actions build.
-
-          Source: scrollmapper/bible_databases (current layout lives on the default branch).
-          The script tries jsDelivr first, then raw.githubusercontent.com. KJV is required;
-          the other translations are skipped if they cannot be downloaded.
-          """
-          import json, os, pathlib, time, urllib.error, urllib.request
-
-          out = pathlib.Path('app/src/main/assets')
-          out.mkdir(parents=True, exist_ok=True)
-
-          CDN = 'https://cdn.jsdelivr.net/gh/scrollmapper/bible_databases'
-          RAW = os.environ.get('LW_DATA_RAW', 'https://raw.githubusercontent.com/scrollmapper/bible_databases')
-          REFS = ['master', 'main']
-          PATHS = ['formats/json/{v}.json', 'formats/json/{v}/{v}.json']
-          versions = ['KJV', 'ASV', 'BBE', 'Darby', 'YLT', 'Webster', 'DRC']
-
-
-          def candidates(v):
-              for ref in REFS:
-                  for p in PATHS:
-                      yield f"{CDN}@{ref}/{p.format(v=v)}"
-                      yield f"{RAW}/{ref}/{p.format(v=v)}"
-
-
-          def normalize(data):
-              books = data['books']
-              assert books and books[0]['chapters']
-              return [
-                  {'name': b['name'],
-                   'chapters': [{'chapter': c['chapter'],
-                                 'verses': [{'verse': x['verse'], 'text': x['text']} for x in c['verses']]}
-                                for c in b['chapters']]}
-                  for b in books
-              ]
-
-
-          def download(v):
-              last = None
-              for url in candidates(v):
-                  for attempt in range(3):
-                      try:
-                          with urllib.request.urlopen(url, timeout=90) as r:
-                              data = json.load(r)
-                          result = normalize(data)
-                          print(f'{v}: OK from {url}', flush=True)
-                          return result
-                      except urllib.error.HTTPError as e:
-                          last = f'{url} -> HTTP {e.code}'
-                          print(f'{v}: {last}', flush=True)
-                          if e.code == 404:
-                              break  # no point retrying a missing file
-                          time.sleep(5 * (attempt + 1))
-                      except Exception as e:  # network error or unexpected JSON shape
-                          last = f'{url} -> {type(e).__name__}: {e}'
-                          print(f'{v}: {last}', flush=True)
-                          time.sleep(5 * (attempt + 1))
-              raise RuntimeError(f'{v}: all download locations failed. Last error: {last}')
-
-
-          def list_repo_paths(name):
-              """Diagnostic only: show where a translation file actually lives in the dataset repo."""
-              try:
-                  url = 'https://api.github.com/repos/scrollmapper/bible_databases/git/trees/master?recursive=1'
-                  with urllib.request.urlopen(url, timeout=60) as r:
-                      tree = json.load(r)['tree']
-                  hits = [t['path'] for t in tree if name.lower() in t['path'].lower() and 'json' in t['path'].lower()]
-                  print(f'Paths in the dataset repo matching {name} (json):', hits[:20], flush=True)
-              except Exception as e:
-                  print('Could not list dataset repo paths:', e, flush=True)
-
-
-          manifest = []
-          for v in versions:
-              try:
-                  data = download(v)
-              except Exception as e:
-                  print(e, flush=True)
-                  if v == 'KJV':
-                      list_repo_paths('KJV')
-                      raise
-                  print(f'Skipping optional translation {v}', flush=True)
-                  continue
-              (out / (v + '.js')).write_text(
-                  'window.bibleData=window.bibleData||{};window.bibleData[' + json.dumps(v) + ']='
-                  + json.dumps(data, ensure_ascii=False) + ';', encoding='utf8')
-              manifest.append(v)
-
-          (out / 'versions.js').write_text('const versions=' + json.dumps(manifest) + ';', encoding='utf8')
-          print('Included:', manifest)
+          # Keeps the project's own fetch.py (and its GitHub API fallback); only adds jsDelivr as the first source.
+          python3 - << 'PYEOF'
+          import pathlib, re
+          p = pathlib.Path('tools/fetch.py')
+          if not p.is_file():
+              raise SystemExit('tools/fetch.py not found')
+          s = p.read_text(encoding='utf-8')
+          cdn = 'yield f"https://cdn.jsdelivr.net/gh/scrollmapper/bible_databases@{ref}/{p.format(v=v)}"'
+          pattern = r'^([ \t]*)(yield f"\{RAW\}/\{ref\}/\{p\.format\(v=v\)\}")'
+          if 'cdn.jsdelivr.net' in s:
+              print('Mirror already present.')
+          else:
+              s, n = re.subn(pattern, lambda m: m[1] + cdn + '\n' + m[1] + m[2], s, flags=re.M)
+              if n:
+                  p.write_text(s, encoding='utf-8')
+                  print('Mirror added.')
+              else:
+                  print('::warning::fetch.py layout changed; building with it unmodified.')
           PYEOF
-          else
-            echo "tools/fetch.py does not use scrollmapper; no change."
-          fi
-
-          # Fix 2: android:postSplashScreenTheme is not a platform attribute and breaks resource linking.
-          STYLES=app/src/main/res/values-v31/styles.xml
-          if [ -f "$STYLES" ] && grep -q 'android:postSplashScreenTheme' "$STYLES"; then
-            echo "::warning::Removing unsupported android:postSplashScreenTheme from $STYLES for this build."
-            sed -i 's#<item name="android:postSplashScreenTheme">[^<]*</item>##' "$STYLES"
-          else
-            echo "$STYLES needs no change."
-          fi
 
       - name: Download Bible data
         run: |
@@ -356,7 +246,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LivingWord-Android-APK
+          name: LivingWord-${{ env.APP_VERSION }}-APK
           path: ${{ env.PROJECT_PREFIX }}app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
@@ -381,6 +271,7 @@ jobs:
             build.log
             fetch.log
             languages.log
+            crossrefs.log
             ${{ env.PROJECT_PREFIX }}app/build/reports/
             ${{ env.PROJECT_PREFIX }}app/build/outputs/logs/
           if-no-files-found: ignore
